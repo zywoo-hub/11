@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Heartfelt Rain Atmosphere Editor</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --panel-bg: rgba(10, 14, 24, 0.68);
+        --line: rgba(255, 255, 255, 0.12);
+        --text: #ecf2ff;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        font-family: 'Inter', 'Segoe UI', Roboto, 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+        background: #04070c;
+        color: var(--text);
+      }
+
+      #app {
+        position: fixed;
+        inset: 0;
+      }
+
+      canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+
+      .dock-toggle {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        width: 52px;
+        height: 52px;
+        border-radius: 50%;
+        border: 1px solid var(--line);
+        background: rgba(16, 24, 40, 0.8);
+        color: #d8e8ff;
+        backdrop-filter: blur(8px);
+        cursor: pointer;
+        display: grid;
+        place-items: center;
+        font-size: 22px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      }
+
+      .panel {
+        position: fixed;
+        right: 18px;
+        bottom: 80px;
+        width: min(92vw, 280px);
+        border-radius: 16px;
+        border: 1px solid var(--line);
+        background: var(--panel-bg);
+        padding: 14px;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+        transition: opacity 0.25s ease, transform 0.25s ease;
+      }
+
+      .panel[aria-hidden='true'] {
+        opacity: 0;
+        transform: translateY(10px) scale(0.98);
+        pointer-events: none;
+      }
+
+      .row {
+        display: grid;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+
+      .row label {
+        font-size: 12px;
+        letter-spacing: 0.03em;
+        color: rgba(236, 242, 255, 0.88);
+      }
+
+      input[type='range'] {
+        width: 100%;
+      }
+
+      .upload {
+        width: 100%;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        background: rgba(255, 255, 255, 0.05);
+        color: var(--text);
+        cursor: pointer;
+      }
+
+      .hint {
+        font-size: 11px;
+        line-height: 1.4;
+        color: rgba(236, 242, 255, 0.72);
+        margin: 6px 0 0;
+      }
+
+      #fileInput {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="glCanvas"></canvas>
+      <canvas id="bgCanvas" hidden></canvas>
+    </div>
+
+    <button id="toggle" class="dock-toggle" aria-label="打开控制台">☔</button>
+
+    <div id="panel" class="panel" aria-hidden="true">
+      <div class="row">
+        <label for="rain">雨势（Rain）</label>
+        <input id="rain" type="range" min="0" max="1" step="0.01" value="0.58" />
+      </div>
+      <div class="row">
+        <label for="mist">雾气（Mist）</label>
+        <input id="mist" type="range" min="0" max="1" step="0.01" value="0.32" />
+      </div>
+      <div class="row">
+        <label for="refract">折射率（Refraction）</label>
+        <input id="refract" type="range" min="0" max="1.8" step="0.01" value="0.82" />
+      </div>
+      <button id="uploadBtn" class="upload">上传图片或视频替换背景</button>
+      <input id="fileInput" type="file" accept="image/*,video/*" />
+      <p class="hint">默认背景为双色流体渐变；上传后自动替换。可实时调参体验雨滴驻留、汇聚与滑落。</p>
+    </div>
+
+    <script>
+      const glCanvas = document.getElementById('glCanvas');
+      const bgCanvas = document.getElementById('bgCanvas');
+      const panel = document.getElementById('panel');
+      const toggle = document.getElementById('toggle');
+      const uploadBtn = document.getElementById('uploadBtn');
+      const fileInput = document.getElementById('fileInput');
+
+      const ui = {
+        rain: document.getElementById('rain'),
+        mist: document.getElementById('mist'),
+        refract: document.getElementById('refract')
+      };
+
+      let uploadedImage = null;
+      let uploadedVideo = null;
+      let mediaType = 0;
+
+      const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+      const gl = glCanvas.getContext('webgl', { antialias: true, alpha: false });
+
+      if (!gl) {
+        document.body.innerHTML = '<div style="padding:24px;color:white;">当前设备不支持 WebGL，无法运行雨滴折射效果。</div>';
+        throw new Error('WebGL not supported');
+      }
+
+      const vertexShaderSrc = `
+        attribute vec2 a_pos;
+        varying vec2 v_uv;
+        void main() {
+          v_uv = 0.5 * (a_pos + 1.0);
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+      `;
+
+      const fragmentShaderSrc = `
+        precision highp float;
+        varying vec2 v_uv;
+
+        uniform vec2 u_res;
+        uniform float u_time;
+        uniform float u_rain;
+        uniform float u_mist;
+        uniform float u_refract;
+        uniform sampler2D u_bg;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 345.45));
+          p += dot(p, p + 34.345);
+          return fract(p.x * p.y);
+        }
+
+        vec2 rot(vec2 p, float a) {
+          float c = cos(a), s = sin(a);
+          return mat2(c, -s, s, c) * p;
+        }
+
+        float dropMask(vec2 uv, vec2 center, vec2 axis, float body, float trail) {
+          vec2 q = uv - center;
+          q = q / axis;
+          float droplet = exp(-dot(q, q) * body);
+
+          float t = clamp((uv.y - center.y + axis.y * 1.3) / (axis.y * 2.7), 0.0, 1.0);
+          float taper = smoothstep(1.0, 0.0, abs((uv.x - center.x) / axis.x));
+          float streak = exp(-t * 7.0) * taper * trail;
+          return max(droplet, streak);
+        }
+
+        vec2 dropNormal(vec2 uv, vec2 center, vec2 axis, float body, float trail) {
+          float eps = 0.003;
+          float c = dropMask(uv, center, axis, body, trail);
+          float cx = dropMask(uv + vec2(eps, 0.0), center, axis, body, trail);
+          float cy = dropMask(uv + vec2(0.0, eps), center, axis, body, trail);
+          vec2 g = vec2(cx - c, cy - c);
+          return g;
+        }
+
+        vec2 dynamicFlow(vec2 uv, float time) {
+          vec2 accum = vec2(0.0);
+          float intensity = mix(0.45, 1.2, u_rain);
+
+          for (int i = 0; i < 24; i++) {
+            float fi = float(i);
+            vec2 cell = vec2(mod(fi, 6.0), floor(fi / 6.0));
+            vec2 grid = vec2(6.0, 4.0);
+            vec2 id = cell;
+
+            float n = hash21(id + floor(time * 0.12));
+            float offset = hash21(id + 11.0) - 0.5;
+
+            float life = fract(time * mix(0.08, 0.3, u_rain) + n + fi * 0.031);
+            float y = mix(1.2, -0.25, life);
+            float x = (id.x + 0.5 + 0.35 * sin(time * 0.6 + fi * 1.7) + offset * 0.8) / grid.x;
+            vec2 center = vec2(x, y);
+
+            float merge = smoothstep(0.35, 0.95, life);
+            float radius = mix(0.038, 0.019, merge) * (0.8 + n * 0.8);
+            vec2 axis = vec2(radius * (1.2 + n * 0.8), radius * (1.5 + merge * 2.5));
+
+            float stay = smoothstep(0.0, 0.25, life) * (1.0 - smoothstep(0.95, 1.0, life));
+            float trail = smoothstep(0.15, 1.0, life) * intensity;
+
+            vec2 jitterUv = uv + vec2(sin(uv.y * 15.0 + fi), cos(uv.x * 11.0 - fi)) * 0.0016;
+            vec2 nrm = dropNormal(jitterUv, center, axis, mix(22.0, 36.0, merge), mix(0.7, 1.5, merge) * trail);
+            accum += nrm * stay;
+          }
+
+          return accum;
+        }
+
+        vec3 sampleBg(vec2 uv) {
+          return texture2D(u_bg, uv).rgb;
+        }
+
+        void main() {
+          vec2 uv = v_uv;
+          float t = u_time;
+
+          vec2 rainN = dynamicFlow(uv, t);
+
+          float micro = (hash21(uv * u_res + t * 5.0) - 0.5) * 0.0008;
+          vec2 refraction = (rainN * 0.22 + vec2(micro)) * u_refract;
+          vec2 bgUv = clamp(uv + refraction, 0.0, 1.0);
+
+          vec3 col = sampleBg(bgUv);
+
+          float drops = clamp(length(rainN) * 4.6, 0.0, 1.0);
+          float mist = u_mist * (0.22 + 0.78 * u_rain);
+          float vignette = smoothstep(1.15, 0.2, length(uv - 0.5));
+
+          col = mix(col, vec3(0.74, 0.82, 0.9), mist * (0.35 + drops * 0.3));
+          col += drops * 0.22 * vec3(0.75, 0.88, 1.0);
+          col *= mix(0.92, 1.08, vignette);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `;
+
+      function compileShader(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(shader));
+        }
+        return shader;
+      }
+
+      function createProgram(vsSource, fsSource) {
+        const program = gl.createProgram();
+        gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vsSource));
+        gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fsSource));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(program));
+        }
+        return program;
+      }
+
+      const program = createProgram(vertexShaderSrc, fragmentShaderSrc);
+      gl.useProgram(program);
+
+      const posLoc = gl.getAttribLocation(program, 'a_pos');
+      const quad = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW
+      );
+      gl.enableVertexAttribArray(posLoc);
+      gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+      const uniforms = {
+        res: gl.getUniformLocation(program, 'u_res'),
+        time: gl.getUniformLocation(program, 'u_time'),
+        rain: gl.getUniformLocation(program, 'u_rain'),
+        mist: gl.getUniformLocation(program, 'u_mist'),
+        refract: gl.getUniformLocation(program, 'u_refract'),
+        bg: gl.getUniformLocation(program, 'u_bg')
+      };
+
+      const bgTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, bgTexture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.uniform1i(uniforms.bg, 0);
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.floor(innerWidth * dpr);
+        const h = Math.floor(innerHeight * dpr);
+        if (glCanvas.width !== w || glCanvas.height !== h) {
+          glCanvas.width = w;
+          glCanvas.height = h;
+          bgCanvas.width = w;
+          bgCanvas.height = h;
+          gl.viewport(0, 0, w, h);
+        }
+      }
+
+      function drawDefaultFluid(time) {
+        const w = bgCanvas.width;
+        const h = bgCanvas.height;
+        const g = bgCtx.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, '#5f7dff');
+        g.addColorStop(1, '#f06bce');
+        bgCtx.fillStyle = g;
+        bgCtx.fillRect(0, 0, w, h);
+
+        bgCtx.globalCompositeOperation = 'lighter';
+        for (let i = 0; i < 6; i++) {
+          const x = (0.2 + i * 0.15 + 0.05 * Math.sin(time * 0.0003 + i)) * w;
+          const y = (0.28 + 0.16 * Math.cos(time * 0.00045 + i * 1.7)) * h;
+          const r = (0.2 + 0.03 * i + 0.04 * Math.sin(time * 0.0005 + i * 2.2)) * h;
+          const rg = bgCtx.createRadialGradient(x, y, r * 0.1, x, y, r);
+          rg.addColorStop(0, 'rgba(255,255,255,0.25)');
+          rg.addColorStop(1, 'rgba(255,255,255,0)');
+          bgCtx.fillStyle = rg;
+          bgCtx.beginPath();
+          bgCtx.arc(x, y, r, 0, Math.PI * 2);
+          bgCtx.fill();
+        }
+        bgCtx.globalCompositeOperation = 'source-over';
+      }
+
+      function drawBackground(time) {
+        if (mediaType === 1 && uploadedImage) {
+          const w = bgCanvas.width;
+          const h = bgCanvas.height;
+          const ratio = uploadedImage.width / uploadedImage.height;
+          const targetRatio = w / h;
+          let dw = w;
+          let dh = h;
+          if (ratio > targetRatio) {
+            dh = h;
+            dw = h * ratio;
+          } else {
+            dw = w;
+            dh = w / ratio;
+          }
+          const x = (w - dw) * 0.5;
+          const y = (h - dh) * 0.5;
+          bgCtx.drawImage(uploadedImage, x, y, dw, dh);
+          return;
+        }
+
+        if (mediaType === 2 && uploadedVideo && uploadedVideo.readyState >= 2) {
+          const w = bgCanvas.width;
+          const h = bgCanvas.height;
+          const ratio = uploadedVideo.videoWidth / uploadedVideo.videoHeight;
+          const targetRatio = w / h;
+          let dw = w;
+          let dh = h;
+          if (ratio > targetRatio) {
+            dh = h;
+            dw = h * ratio;
+          } else {
+            dw = w;
+            dh = w / ratio;
+          }
+          const x = (w - dw) * 0.5;
+          const y = (h - dh) * 0.5;
+          bgCtx.drawImage(uploadedVideo, x, y, dw, dh);
+          return;
+        }
+
+        drawDefaultFluid(time);
+      }
+
+      function updateTexture() {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, bgTexture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, bgCanvas);
+      }
+
+      let start = performance.now();
+      function render(now) {
+        resize();
+        drawBackground(now);
+        updateTexture();
+
+        gl.uniform2f(uniforms.res, glCanvas.width, glCanvas.height);
+        gl.uniform1f(uniforms.time, (now - start) * 0.001);
+        gl.uniform1f(uniforms.rain, parseFloat(ui.rain.value));
+        gl.uniform1f(uniforms.mist, parseFloat(ui.mist.value));
+        gl.uniform1f(uniforms.refract, parseFloat(ui.refract.value));
+
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        requestAnimationFrame(render);
+      }
+
+      requestAnimationFrame(render);
+
+      toggle.addEventListener('click', () => {
+        const hidden = panel.getAttribute('aria-hidden') === 'true';
+        panel.setAttribute('aria-hidden', String(!hidden));
+      });
+
+      uploadBtn.addEventListener('click', () => fileInput.click());
+
+      function clearMedia() {
+        if (uploadedVideo) {
+          uploadedVideo.pause();
+          uploadedVideo.src = '';
+        }
+        uploadedVideo = null;
+        uploadedImage = null;
+      }
+
+      fileInput.addEventListener('change', (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+
+        clearMedia();
+        const url = URL.createObjectURL(file);
+
+        if (file.type.startsWith('image/')) {
+          const img = new Image();
+          img.onload = () => {
+            uploadedImage = img;
+            mediaType = 1;
+            URL.revokeObjectURL(url);
+          };
+          img.src = url;
+          return;
+        }
+
+        if (file.type.startsWith('video/')) {
+          const video = document.createElement('video');
+          video.src = url;
+          video.loop = true;
+          video.muted = true;
+          video.playsInline = true;
+          video.autoplay = true;
+          video.onloadeddata = () => {
+            uploadedVideo = video;
+            mediaType = 2;
+            video.play().catch(() => {});
+          };
+          return;
+        }
+
+        mediaType = 0;
+      });
+
+      window.addEventListener('resize', resize);
+    </script>
+  </body>
+</html>
